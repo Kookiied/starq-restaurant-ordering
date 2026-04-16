@@ -1,0 +1,41 @@
+{
+  "name": "starq-restaurant-ordering",
+  "version": "1.0.0",
+  "description": "StarQ full-stack restaurant ordering system with QR table ordering, kitchen queue tracking, service requests, table management, and payment status.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "server": "node server.js",
+    "client": "vite",
+    "dev": "concurrently \"npm run server\" \"npm run client\"",
+    "build": "vite build",
+    "preview": "npm run build && npm start"
+  },
+  "keywords": [
+    "restaurant",
+    "ordering",
+    "full-stack",
+    "kitchen-dashboard",
+    "resume-project"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.4.1",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.3",
+    "socket.io-client": "^4.8.3"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.0.1",
+    "concurrently": "^9.2.1",
+    "react": "^19.2.5",
+    "react-dom": "^19.2.5",
+    "vite": "^8.0.8"
+  }
+}
