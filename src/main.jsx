@@ -9,6 +9,31 @@ const money = new Intl.NumberFormat("en-IN", {
   maximumFractionDigits: 0
 });
 
+const params = new URLSearchParams(window.location.search);
+
+let razorpayScriptPromise = null;
+
+function loadRazorpayScript() {
+  if (window.Razorpay) return Promise.resolve(true);
+  if (razorpayScriptPromise) return razorpayScriptPromise;
+  razorpayScriptPromise = new Promise((resolve) => {
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+    document.body.appendChild(script);
+  });
+  return razorpayScriptPromise;
+}
+
+function downloadDataUrl(filename, dataUrl) {
+  const link = document.createElement("a");
+  link.href = dataUrl;
+  link.download = filename;
+  link.click();
+}
+
 const api = async (path, options = {}, token = "") => {
   const response = await fetch(path, {
     headers: {
@@ -23,34 +48,42 @@ const api = async (path, options = {}, token = "") => {
 };
 
 function App() {
-  const [state, setState] = useState({ restaurant: {}, tables: [], menu: [], orders: [], serviceRequests: [] });
-  const [cart, setCart] = useState(new Map());
   const [session, setSession] = useState(() => JSON.parse(localStorage.getItem("starq-session") || "null"));
   const [view, setView] = useState("customer");
   const [message, setMessage] = useState("");
+  const [signupMessage, setSignupMessage] = useState("");
+  const [state, setState] = useState({
+    restaurants: [],
+    activeRestaurant: null,
+    tables: [],
+    menu: [],
+    orders: [],
+    serviceRequests: []
+  });
+  const [analytics, setAnalytics] = useState({
+    totalOrders: 0,
+    paidRevenue: 0,
+    pendingPayments: 0,
+    activeOrders: 0,
+    averageEtaMinutes: 0,
+    topItems: [],
+    busiestTables: []
+  });
+  const [cart, setCart] = useState(new Map());
   const [form, setForm] = useState({ customerName: "Guest", paymentMethod: "razorpay", notes: "" });
-  const tableFromUrl = new URLSearchParams(window.location.search).get("table");
-  const [tableId, setTableId] = useState(tableFromUrl || "t1");
+  const [profileForm, setProfileForm] = useState({ name: "", tagline: "", accent: "#2f9e7e", logoUrl: "", cuisine: "", city: "" });
+  const [restaurantSlug, setRestaurantSlug] = useState(params.get("restaurant") || session?.user?.restaurantSlug || "starq-bistro");
+  const [tableId, setTableId] = useState(params.get("table") || "");
+  const [showSignup, setShowSignup] = useState(false);
 
   const token = session?.token || "";
-
-  useEffect(() => {
-    loadState();
-    const socket = io();
-    socket.on("state:changed", setState);
-    return () => socket.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (session) localStorage.setItem("starq-session", JSON.stringify(session));
-    else localStorage.removeItem("starq-session");
-  }, [session]);
-
+  const activeRestaurant = state.activeRestaurant;
   const activeTable = state.tables.find((table) => table.id === tableId) || state.tables[0];
   const availableMenu = state.menu.filter((item) => item.available);
   const cartItems = Array.from(cart.values());
   const cartTotal = cartItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
-  const latestOrder = state.orders.find((order) => order.tableId === activeTable?.id);
+  const latestOrder = activeTable ? state.orders.find((order) => order.tableId === activeTable.id) : null;
+
   const metrics = useMemo(() => {
     const activeOrders = state.orders.filter((order) => !["served", "cancelled"].includes(order.status));
     return {
@@ -61,19 +94,104 @@ function App() {
     };
   }, [state]);
 
-  async function loadState() {
-    setState(await api("/api/state"));
+  useEffect(() => {
+    loadState(restaurantSlug);
+    const socket = io();
+    socket.on("state:changed", (incoming) => {
+      if (incoming.activeRestaurant?.slug === restaurantSlug) {
+        setState(incoming);
+      }
+    });
+    return () => socket.disconnect();
+  }, [restaurantSlug]);
+
+  useEffect(() => {
+    if (!tableId && state.tables[0]) {
+      setTableId(state.tables[0].id);
+    }
+  }, [state.tables, tableId]);
+
+  useEffect(() => {
+    if (state.activeRestaurant) {
+      setProfileForm({
+        name: state.activeRestaurant.name || "",
+        tagline: state.activeRestaurant.tagline || "",
+        accent: state.activeRestaurant.accent || "#2f9e7e",
+        logoUrl: state.activeRestaurant.logoUrl || "",
+        cuisine: state.activeRestaurant.cuisine || "",
+        city: state.activeRestaurant.city || ""
+      });
+    }
+  }, [state.activeRestaurant]);
+
+  useEffect(() => {
+    if (session) localStorage.setItem("starq-session", JSON.stringify(session));
+    else localStorage.removeItem("starq-session");
+  }, [session]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(window.location.search);
+    if (restaurantSlug) next.set("restaurant", restaurantSlug);
+    if (tableId) next.set("table", tableId);
+    window.history.replaceState({}, "", `${window.location.pathname}?${next.toString()}`);
+  }, [restaurantSlug, tableId]);
+
+  async function loadState(nextRestaurantSlug = restaurantSlug) {
+    setState(await api(`/api/state?restaurant=${encodeURIComponent(nextRestaurantSlug)}`, {}, token));
   }
+
+  useEffect(() => {
+    if (session?.user?.restaurantSlug === restaurantSlug) {
+      api(`/api/analytics/overview?restaurant=${encodeURIComponent(restaurantSlug)}&days=30`, {}, token)
+        .then(setAnalytics)
+        .catch(() => {});
+    } else {
+      setAnalytics({
+        totalOrders: 0,
+        paidRevenue: 0,
+        pendingPayments: 0,
+        activeOrders: 0,
+        averageEtaMinutes: 0,
+        topItems: [],
+        busiestTables: []
+      });
+    }
+  }, [session, restaurantSlug, token, state.orders.length, state.serviceRequests.length]);
 
   async function login(event) {
     event.preventDefault();
-    const formData = new FormData(event.currentTarget);
     const data = await api("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify(Object.fromEntries(formData.entries()))
+      body: JSON.stringify(Object.fromEntries(new FormData(event.currentTarget).entries()))
     });
     setSession(data);
+    setRestaurantSlug(data.user.restaurantSlug);
     setView("admin");
+    setShowSignup(false);
+    setSignupMessage("");
+    await loadState(data.user.restaurantSlug);
+  }
+
+  async function signup(event) {
+    event.preventDefault();
+    setSignupMessage("");
+    try {
+      const data = await api("/api/onboarding/signup", {
+        method: "POST",
+        body: JSON.stringify(Object.fromEntries(new FormData(event.currentTarget).entries()))
+      });
+      setSession({ user: data.user, token: data.token });
+      setRestaurantSlug(data.user.restaurantSlug);
+      setView("admin");
+      setShowSignup(false);
+      setSignupMessage(
+        `${data.onboarding.restaurant.name} created with ${data.onboarding.tableCount} starter tables and ${data.onboarding.starterMenuCount} sample menu items.`
+      );
+      await loadState(data.user.restaurantSlug);
+      event.currentTarget.reset();
+    } catch (error) {
+      setSignupMessage(error.message);
+    }
   }
 
   function addToCart(item) {
@@ -102,6 +220,7 @@ function App() {
       const order = await api("/api/orders", {
         method: "POST",
         body: JSON.stringify({
+          restaurantSlug,
           tableId,
           ...form,
           items: cartItems.map((item) => ({ id: item.id, quantity: item.quantity }))
@@ -110,6 +229,7 @@ function App() {
       setCart(new Map());
       setForm((current) => ({ ...current, notes: "" }));
       setMessage(`${order.id} sent to kitchen. Queue #${order.queueNumber}.`);
+      await loadState(restaurantSlug);
     } catch (error) {
       setMessage(error.message);
     }
@@ -119,32 +239,44 @@ function App() {
     const notes = { waiter: "Please send a waiter", water: "Need water at the table", bill: "Ready for the bill" };
     const request = await api("/api/service-requests", {
       method: "POST",
-      body: JSON.stringify({ tableId, type, note: notes[type] })
+      body: JSON.stringify({ restaurantSlug, tableId, type, note: notes[type] })
     });
     setMessage(`${request.id} sent to staff.`);
+    await loadState(restaurantSlug);
   }
 
   async function updateOrder(orderId, patch) {
     await api(`/api/orders/${orderId}`, { method: "PATCH", body: JSON.stringify(patch) }, token);
+    await loadState(restaurantSlug);
   }
 
   async function addMenuItem(event) {
     event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.currentTarget).entries());
-    await api("/api/menu", { method: "POST", body: JSON.stringify(data) }, token);
+    await api("/api/menu", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(event.currentTarget).entries())) }, token);
     event.currentTarget.reset();
+    await loadState(restaurantSlug);
+  }
+
+  async function updateRestaurantProfile(event) {
+    event.preventDefault();
+    await api("/api/restaurants/profile", { method: "PATCH", body: JSON.stringify(profileForm) }, token);
+    setSignupMessage("Restaurant branding updated.");
+    await loadState(restaurantSlug);
   }
 
   async function patchMenu(itemId, patch) {
     await api(`/api/menu/${itemId}`, { method: "PATCH", body: JSON.stringify(patch) }, token);
+    await loadState(restaurantSlug);
   }
 
   async function patchTable(tableIdValue, patch) {
     await api(`/api/tables/${tableIdValue}`, { method: "PATCH", body: JSON.stringify(patch) }, token);
+    await loadState(restaurantSlug);
   }
 
   async function patchRequest(requestId, status) {
     await api(`/api/service-requests/${requestId}`, { method: "PATCH", body: JSON.stringify({ status }) }, token);
+    await loadState(restaurantSlug);
   }
 
   async function payLatestOrder() {
@@ -153,21 +285,88 @@ function App() {
       method: "POST",
       body: JSON.stringify({ orderId: latestOrder.id })
     });
-    const paid = window.confirm(`Razorpay demo checkout\nAmount: ${money.format(checkout.amount / 100)}\nMark payment as successful?`);
-    if (!paid) return;
-    await api("/api/payments/razorpay/verify", {
-      method: "POST",
-      body: JSON.stringify({ orderId: latestOrder.id, razorpayPaymentId: `pay_demo_${Date.now()}` })
+    if (checkout.demo) {
+      const paid = window.confirm(`Razorpay demo checkout\nAmount: ${money.format(checkout.amount / 100)}\nMark payment as successful?`);
+      if (!paid) return;
+      await api("/api/payments/razorpay/verify", {
+        method: "POST",
+        body: JSON.stringify({ orderId: latestOrder.id, razorpayPaymentId: `pay_demo_${Date.now()}` })
+      });
+      setMessage(`${latestOrder.id} paid successfully.`);
+      await loadState(restaurantSlug);
+      return;
+    }
+
+    const loaded = await loadRazorpayScript();
+    if (!loaded || !window.Razorpay) {
+      setMessage("Could not load Razorpay checkout.");
+      return;
+    }
+
+    const rzp = new window.Razorpay({
+      key: checkout.key,
+      amount: checkout.amount,
+      currency: checkout.currency,
+      name: activeRestaurant?.name || checkout.name,
+      description: checkout.description,
+      order_id: checkout.razorpayOrderId,
+      image: activeRestaurant?.logoUrl || undefined,
+      handler: async (response) => {
+        await api("/api/payments/razorpay/verify", {
+          method: "POST",
+          body: JSON.stringify({
+            orderId: latestOrder.id,
+            razorpayOrderId: response.razorpay_order_id,
+            razorpayPaymentId: response.razorpay_payment_id,
+            razorpaySignature: response.razorpay_signature
+          })
+        });
+        setMessage(`${latestOrder.id} paid successfully.`);
+        await loadState(restaurantSlug);
+      },
+      prefill: {
+        name: form.customerName,
+        email: "",
+        contact: ""
+      },
+      theme: {
+        color: activeRestaurant?.accent || "#2f9e7e"
+      }
     });
-    setMessage(`${latestOrder.id} paid successfully.`);
+    rzp.open();
   }
+
+  function downloadQr(table) {
+    if (!table?.qrCode) return;
+    downloadDataUrl(`${activeRestaurant?.slug || "restaurant"}-table-${table.number}.png`, table.qrCode);
+  }
+
+  function printQrPack() {
+    const content = state.tables
+      .map(
+        (table) => `
+          <div style="page-break-inside:avoid;border:1px solid #ddd;border-radius:8px;padding:24px;margin:16px;display:inline-block;text-align:center;">
+            <h2 style="margin:0 0 8px;">${activeRestaurant?.name || "Restaurant"}</h2>
+            <p style="margin:0 0 12px;">Table ${table.number}</p>
+            <img src="${table.qrCode}" style="width:220px;height:220px;" />
+            <p style="font-size:12px;word-break:break-all;">${table.qrUrl}</p>
+          </div>
+        `
+      )
+      .join("");
+    const printWindow = window.open("", "_blank");
+    printWindow.document.write(`<html><head><title>${activeRestaurant?.name || "StarQ"} QR Pack</title></head><body>${content}<script>window.onload=()=>window.print()<\/script></body></html>`);
+    printWindow.document.close();
+  }
+
+  const adminForCurrentRestaurant = session?.user?.restaurantSlug === restaurantSlug ? session : null;
 
   return (
     <>
       <header className="topbar">
         <div>
-          <p className="eyebrow">StarQ Restaurant OS</p>
-          <h1>Scan, order, pay, and watch the kitchen queue move live.</h1>
+          <p className="eyebrow">StarQ Multi-Restaurant OS</p>
+          <h1>{activeRestaurant ? `${activeRestaurant.name} runs on StarQ.` : "Multi-restaurant ordering, kitchen flow, and admin control."}</h1>
         </div>
         <nav className="tabs">
           {["customer", "kitchen", "admin"].map((tab) => (
@@ -179,26 +378,61 @@ function App() {
       </header>
 
       <main>
+        <section className="login-strip">
+          <div>
+            <strong>{activeRestaurant ? activeRestaurant.name : "Restaurant loading"}</strong>
+            <p>Each restaurant has its own admin, tables, menu, orders, and service requests.</p>
+          </div>
+          <div className="login-form">
+            <select value={restaurantSlug} onChange={(event) => { setRestaurantSlug(event.target.value); setCart(new Map()); }}>
+              {state.restaurants.map((restaurant) => (
+                <option key={restaurant.id} value={restaurant.slug}>{restaurant.name}</option>
+              ))}
+            </select>
+          </div>
+        </section>
+
         {view === "admin" && (
           <section className="login-strip">
             <div>
-              <strong>{session ? `${session.user.name} logged in as admin` : "Admin login"}</strong>
-              <p>Customer ordering and kitchen updates do not need login. Admin tools are protected.</p>
+              <strong>{adminForCurrentRestaurant ? `${adminForCurrentRestaurant.user.name} manages ${activeRestaurant?.name}` : "Restaurant admin login"}</strong>
+              <p>Use the admin account for the currently selected restaurant, or create a brand-new restaurant and get starter tables instantly.</p>
             </div>
-            {session ? (
+            {adminForCurrentRestaurant ? (
               <button className="secondary-action" onClick={() => setSession(null)}>Logout</button>
             ) : (
-              <form className="login-form" onSubmit={login}>
-                <input name="email" type="email" defaultValue="admin@starq.com" />
-                <input name="password" type="password" defaultValue="admin123" />
-                <button className="primary-action">Login</button>
-              </form>
+              <div className="auth-stack">
+                <div className="auth-toggle">
+                  <button className={!showSignup ? "tab active" : "tab"} onClick={() => setShowSignup(false)}>Login</button>
+                  <button className={showSignup ? "tab active" : "tab"} onClick={() => setShowSignup(true)}>Create Restaurant</button>
+                </div>
+                {!showSignup ? (
+                  <form className="login-form" onSubmit={login}>
+                    <input name="email" type="email" defaultValue={restaurantSlug === "coastal-spoon" ? "admin@coastalspoon.com" : "admin@starq.com"} />
+                    <input name="password" type="password" defaultValue="admin123" />
+                    <button className="primary-action">Login</button>
+                  </form>
+                ) : (
+                  <form className="signup-form" onSubmit={signup}>
+                    <input name="ownerName" placeholder="Owner name" required />
+                    <input name="restaurantName" placeholder="Restaurant name" required />
+                    <input name="email" type="email" placeholder="Admin email" required />
+                    <input name="password" type="password" placeholder="Password" minLength="6" required />
+                    <input name="city" placeholder="City" />
+                    <input name="cuisine" placeholder="Cuisine type" />
+                    <input name="tableCount" type="number" min="4" max="40" defaultValue="8" placeholder="Tables" />
+                    <button className="primary-action">Create Restaurant</button>
+                  </form>
+                )}
+                {signupMessage && <p className="message">{signupMessage}</p>}
+              </div>
             )}
           </section>
         )}
 
         {view === "customer" && (
           <CustomerView
+            restaurant={activeRestaurant}
             activeTable={activeTable}
             tables={state.tables}
             tableId={tableId}
@@ -219,19 +453,26 @@ function App() {
         )}
 
         {view === "kitchen" && (
-          <KitchenView orders={state.orders} requests={state.serviceRequests} updateOrder={updateOrder} patchRequest={patchRequest} />
+          <KitchenView restaurant={activeRestaurant} orders={state.orders} requests={state.serviceRequests} updateOrder={updateOrder} patchRequest={patchRequest} />
         )}
 
         {view === "admin" && (
           <AdminView
+            restaurant={activeRestaurant}
             state={state}
             metrics={metrics}
-            session={session}
+            session={adminForCurrentRestaurant}
             addMenuItem={addMenuItem}
+            updateRestaurantProfile={updateRestaurantProfile}
+            profileForm={profileForm}
+            setProfileForm={setProfileForm}
             patchMenu={patchMenu}
             patchTable={patchTable}
             updateOrder={updateOrder}
             patchRequest={patchRequest}
+            analytics={analytics}
+            printQrPack={printQrPack}
+            downloadQr={downloadQr}
           />
         )}
       </main>
@@ -241,6 +482,7 @@ function App() {
 
 function CustomerView(props) {
   const {
+    restaurant,
     activeTable,
     tables,
     tableId,
@@ -264,8 +506,8 @@ function CustomerView(props) {
       <div className="scan-hero">
         <div>
           <p className="eyebrow">No app needed</p>
-          <h2>{activeTable ? `Table ${activeTable.number}` : "Table ordering"}</h2>
-          <p>Scan the QR code, order from the live menu, request service, and pay from the table.</p>
+          <h2>{restaurant ? restaurant.name : "Restaurant ordering"}</h2>
+          <p>{restaurant?.tagline || "Scan the QR code, order from the live menu, request service, and pay from the table."}</p>
         </div>
         {activeTable?.qrCode && <img className="qr-image" src={activeTable.qrCode} alt={`QR code for table ${activeTable.number}`} />}
       </div>
@@ -343,11 +585,11 @@ function Tracking({ order, onPay }) {
   );
 }
 
-function KitchenView({ orders, requests, updateOrder, patchRequest }) {
+function KitchenView({ restaurant, orders, requests, updateOrder, patchRequest }) {
   const activeOrders = orders.filter((order) => !["served", "cancelled"].includes(order.status));
   return (
     <section>
-      <div className="section-heading"><div><p className="eyebrow">Realtime</p><h2>Kitchen Queue</h2></div></div>
+      <div className="section-heading"><div><p className="eyebrow">Realtime</p><h2>{restaurant ? `${restaurant.name} Kitchen Queue` : "Kitchen Queue"}</h2></div></div>
       <div className="order-board">
         {activeOrders.map((order) => <OrderCard key={order.id} order={order} updateOrder={updateOrder} />)}
       </div>
@@ -377,24 +619,43 @@ function OrderCard({ order, updateOrder }) {
       <ul className="order-items">{order.items.map((item) => <li key={`${order.id}-${item.id}`}>{item.quantity}x {item.name}</li>)}</ul>
       <p>{order.notes || "No special notes."}</p>
       <div className="item-meta"><span className={`pill ${order.paymentStatus}`}>{order.paymentStatus}</span><strong>{money.format(order.total)}</strong></div>
-      {updateOrder && <div className="status-actions">{statuses.map((status) => <button key={status} className={order.status === status ? "active" : ""} onClick={() => updateOrder(order.id, { status })}>{title(status)}</button>)}</div>}
+      <div className="status-actions">{statuses.map((status) => <button key={status} className={order.status === status ? "active" : ""} onClick={() => updateOrder(order.id, { status })}>{title(status)}</button>)}</div>
     </article>
   );
 }
 
-function AdminView({ state, metrics, session, addMenuItem, patchMenu, patchTable, updateOrder, patchRequest }) {
-  const allowed = session?.user.role === "admin";
+function AdminView({ restaurant, state, metrics, session, addMenuItem, updateRestaurantProfile, profileForm, setProfileForm, patchMenu, patchTable, updateOrder, patchRequest, analytics, printQrPack, downloadQr }) {
+  const allowed = Boolean(session);
   return (
     <section>
-      <div className="section-heading"><div><p className="eyebrow">Back Office</p><h2>Admin Dashboard</h2></div></div>
-      {!allowed && <div className="empty-state">Login as admin to manage StarQ.</div>}
+      <div className="section-heading"><div><p className="eyebrow">Back Office</p><h2>{restaurant ? `${restaurant.name} Admin Dashboard` : "Admin Dashboard"}</h2></div></div>
+      {!allowed && <div className="empty-state">Login with the selected restaurant's admin account to manage its data.</div>}
+      {allowed && (
+        <div className="empty-state">
+          Onboarding checklist: confirm restaurant details, review starter tables, replace sample menu items, and print the QR codes for each table.
+        </div>
+      )}
       <div className="metrics-grid">
         <Metric label="Active orders" value={metrics.activeOrders} />
         <Metric label="Paid revenue" value={money.format(metrics.revenue)} />
         <Metric label="Open requests" value={metrics.openRequests} />
-        <Metric label="Occupied tables" value={`${metrics.occupiedTables}/${state.tables.length}`} />
+        <Metric label="Occupied tables" value={`${metrics.occupiedTables}/${state.tables.length || 0}`} />
       </div>
       <div className="admin-grid">
+        <section className="admin-section">
+          <h3>Branding</h3>
+          <form className="stack-form" onSubmit={updateRestaurantProfile}>
+            <input value={profileForm.name} onChange={(event) => setProfileForm({ ...profileForm, name: event.target.value })} placeholder="Restaurant name" disabled={!allowed} />
+            <input value={profileForm.tagline} onChange={(event) => setProfileForm({ ...profileForm, tagline: event.target.value })} placeholder="Tagline" disabled={!allowed} />
+            <input value={profileForm.logoUrl} onChange={(event) => setProfileForm({ ...profileForm, logoUrl: event.target.value })} placeholder="Logo URL" disabled={!allowed} />
+            <div className="color-row">
+              <input value={profileForm.cuisine} onChange={(event) => setProfileForm({ ...profileForm, cuisine: event.target.value })} placeholder="Cuisine" disabled={!allowed} />
+              <input value={profileForm.city} onChange={(event) => setProfileForm({ ...profileForm, city: event.target.value })} placeholder="City" disabled={!allowed} />
+            </div>
+            <label>Brand accent<input type="color" value={profileForm.accent} onChange={(event) => setProfileForm({ ...profileForm, accent: event.target.value })} disabled={!allowed} /></label>
+            <button className="primary-action" disabled={!allowed}>Save Branding</button>
+          </form>
+        </section>
         <section className="admin-section">
           <h3>Add Menu Item</h3>
           <form className="stack-form" onSubmit={addMenuItem}>
@@ -405,21 +666,32 @@ function AdminView({ state, metrics, session, addMenuItem, patchMenu, patchTable
             <button className="primary-action" disabled={!allowed}>Add Item</button>
           </form>
         </section>
-        <section className="admin-section"><h3>QR Tables</h3><div className="admin-list">{state.tables.map((table) => <TableRow key={table.id} table={table} allowed={allowed} patchTable={patchTable} />)}</div></section>
+        <section className="admin-section"><h3>QR Tables</h3><button className="secondary-action" onClick={printQrPack}>Print QR Pack</button><div className="admin-list">{state.tables.map((table) => <TableRow key={table.id} table={table} allowed={allowed} patchTable={patchTable} downloadQr={downloadQr} />)}</div></section>
         <section className="admin-section"><h3>Menu Availability</h3><div className="admin-list">{state.menu.map((item) => <div className="admin-row" key={item.id}><div><strong>{item.name}</strong><span>{item.category} · {money.format(item.price)}</span></div><button className="small-action" disabled={!allowed} onClick={() => patchMenu(item.id, { available: !item.available })}>{item.available ? "Hide" : "Show"}</button></div>)}</div></section>
         <section className="admin-section"><h3>Payments</h3><div className="admin-list">{state.orders.slice(0, 8).map((order) => <div className="admin-row" key={order.id}><div><strong>{order.id} · Table {order.tableNumber}</strong><span>{money.format(order.total)} · {order.paymentMethod}</span></div><div className="row-actions"><span className={`pill ${order.paymentStatus}`}>{order.paymentStatus}</span><button className="small-action" disabled={!allowed} onClick={() => updateOrder(order.id, { paymentStatus: "paid" })}>Paid</button><button className="small-action" disabled={!allowed} onClick={() => updateOrder(order.id, { paymentStatus: "refunded" })}>Refund</button></div></div>)}</div></section>
         <section className="admin-section"><h3>Service Requests</h3><div className="admin-list">{state.serviceRequests.map((request) => <div className="admin-row" key={request.id}><div><strong>{request.id} · Table {request.tableNumber}</strong><span>{title(request.type)} · {request.note}</span></div><button className="small-action" disabled={!allowed} onClick={() => patchRequest(request.id, "done")}>Done</button></div>)}</div></section>
+        <section className="admin-section">
+          <h3>Analytics</h3>
+          <div className="admin-list">
+            <div className="admin-row"><div><strong>Total Orders</strong><span>{analytics.totalOrders} in the last 30 days</span></div></div>
+            <div className="admin-row"><div><strong>Average ETA</strong><span>{analytics.averageEtaMinutes} minutes</span></div></div>
+            <div className="admin-row"><div><strong>Pending Payments</strong><span>{analytics.pendingPayments}</span></div></div>
+            <div className="admin-row"><div><strong>Top Items</strong><span>{analytics.topItems.length ? analytics.topItems.map((item) => `${item.name} (${item.quantity})`).join(", ") : "No paid order data yet."}</span></div></div>
+            <div className="admin-row"><div><strong>Busiest Tables</strong><span>{analytics.busiestTables.length ? analytics.busiestTables.map((table) => `T${table.tableNumber} (${table.orders})`).join(", ") : "No table trend yet."}</span></div></div>
+          </div>
+        </section>
       </div>
     </section>
   );
 }
 
-function TableRow({ table, allowed, patchTable }) {
+function TableRow({ table, allowed, patchTable, downloadQr }) {
   return (
     <div className="table-row">
       <div><strong>Table {table.number}</strong><span>Capacity {table.capacity}</span></div>
       {table.qrCode && <img className="tiny-qr" src={table.qrCode} alt={`QR for table ${table.number}`} />}
       <a className="copy-link" href={table.qrUrl}>{table.qrUrl}</a>
+      <button className="small-action" onClick={() => downloadQr(table)}>Download QR</button>
       <select value={table.status} disabled={!allowed} onChange={(event) => patchTable(table.id, { status: event.target.value })}>
         {["available", "occupied", "reserved", "cleaning"].map((status) => <option key={status}>{status}</option>)}
       </select>

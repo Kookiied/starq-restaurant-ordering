@@ -144,6 +144,28 @@ main {
   justify-content: flex-end;
 }
 
+.auth-stack {
+  display: grid;
+  gap: 12px;
+  min-width: min(100%, 560px);
+}
+
+.auth-toggle {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.signup-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.signup-form button {
+  grid-column: 1 / -1;
+}
+
 input,
 select,
 textarea {
@@ -374,6 +396,12 @@ label {
   gap: 12px;
 }
 
+.color-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
 .metric {
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -466,8 +494,17 @@ label {
 
   .tabs,
   .login-form,
-  .guest-form {
+  .guest-form,
+  .auth-toggle {
     justify-content: start;
+  }
+
+  .signup-form {
+    grid-template-columns: 1fr;
+  }
+
+  .color-row {
+    grid-template-columns: 1fr;
   }
 
   .cart-panel {
